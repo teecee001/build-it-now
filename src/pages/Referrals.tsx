@@ -30,7 +30,7 @@ export default function Referrals() {
   };
 
   const shareLink = () => {
-    const text = `Join Ξ╳oSky and we both get $10! Use my referral code: ${referralCode}`;
+    const text = `Join Ξ╳oSky — paper balances, live markets. Use my referral code: ${referralCode}`;
     if (navigator.share) {
       navigator.share({ title: "Ξ╳oSky Referral", text });
     } else {
@@ -43,7 +43,7 @@ export default function Referrals() {
     if (!redeemInput.trim()) return;
     try {
       await redeemCode.mutateAsync(redeemInput.trim());
-      toast.success("Referral redeemed! $10 bonus credited 🎉");
+      toast.success("Referral code saved. Rewards are reviewed by our team during beta.");
       setRedeemInput("");
     } catch (err: unknown) {
       toast.error(getErrorMessage(err) || "Failed to redeem code");
@@ -52,10 +52,10 @@ export default function Referrals() {
 
   // Milestone tiers
   const milestones = [
-    { count: 1, reward: "$10", label: "First Referral" },
-    { count: 5, reward: "$50 + bonus", label: "5 Friends" },
-    { count: 10, reward: "$100 + VIP", label: "10 Friends" },
-    { count: 25, reward: "$250 + Metal+", label: "25 Friends" },
+    { count: 1, reward: "Referral recorded", label: "First Referral" },
+    { count: 5, reward: "5 friends joined", label: "5 Friends" },
+    { count: 10, reward: "10 friends joined", label: "10 Friends" },
+    { count: 25, reward: "25 friends joined", label: "25 Friends" },
   ];
 
   return (
@@ -66,7 +66,7 @@ export default function Referrals() {
           <Users className="w-6 h-6 text-warning" />
           <h1 className="text-title">Refer & Earn</h1>
         </div>
-        <p className="text-muted-foreground text-sm">Invite friends and you both earn $10</p>
+        <p className="text-muted-foreground text-sm">Invite friends to ExoSky. Rewards are reviewed and credited by our team during beta.</p>
       </motion.div>
 
       {/* Stats Overview */}
@@ -212,7 +212,9 @@ export default function Referrals() {
                   <span className={`text-sm font-semibold font-mono ${
                     r.status === "completed" ? "text-success" : "text-muted-foreground"
                   }`}>
-                    {r.status === "completed" ? `+$${r.reward_amount}` : "Pending"}
+                    {r.status === "completed"
+                      ? Number(r.reward_amount) > 0 ? `+$${r.reward_amount}` : "Recorded"
+                      : "Pending"}
                   </span>
                 </div>
               </Card>

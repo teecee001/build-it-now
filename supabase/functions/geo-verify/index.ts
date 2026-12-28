@@ -83,14 +83,43 @@ Deno.serve(async (req) => {
         return jsonResponse({ success: false, error: "Not authenticated" }, 401);
       }
       const user_id = authedUser.id;
+      const code = typeof country_code === "string" ? country_code.trim().toUpperCase() : "";
+      if (!code) {
+        return jsonResponse({ success: false, error: "Country is required" }, 400);
+      }
+
+      const { data: countryData, error: countryError } = await supabase
+        .from("countries")
+        .select("code, phone_code, is_sanctioned, is_supported")
+        .eq("code", code)
+        .maybeSingle();
+      if (countryError) throw countryError;
+      if (!countryData) {
+        return jsonResponse({ success: false, error: "Country not found", code: "COUNTRY_NOT_FOUND" }, 400);
+      }
+      if (countryData.is_sanctioned) {
+        return jsonResponse({ success: false, error: "Services are not available in your country due to regulatory restrictions.", code: "SANCTIONED" }, 403);
+      }
+      if (!countryData.is_supported) {
+        return jsonResponse({ success: false, error: "Services are not yet available in your country.", code: "UNSUPPORTED" }, 403);
+      }
+
+      const cleanPhone = typeof phone_number === "string" ? phone_number.replace(/[\s()-]/g, "") : "";
+      if (cleanPhone && !cleanPhone.startsWith(countryData.phone_code)) {
+        return jsonResponse({
+          success: false,
+          error: `Phone number must start with ${countryData.phone_code} for ${code}`,
+          code: "PHONE_MISMATCH",
+        }, 400);
+      }
 
       // Upsert geo record
       const { error: geoError } = await supabase
         .from("user_geo_verification")
         .upsert({
           user_id,
-          country_code,
-          phone_number: phone_number || "",
+          country_code: code,
+          phone_number: cleanPhone,
           is_blocked: false,
           block_reason: null,
           vpn_detected: false,
@@ -104,10 +133,13 @@ Deno.serve(async (req) => {
       }
 
       // Update profile
-      await supabase
+      const { error: profileError } = await supabase
         .from("profiles")
-        .update({ country_code, phone_number })
+        .update({ country_code: code, phone_number: cleanPhone })
         .eq("id", user_id);
+      if (profileError) {
+        console.error("Profile geo update error:", profileError);
+      }
 
       return jsonResponse({ success: true, verified: true });
     }
@@ -144,6 +176,6 @@ Deno.serve(async (req) => {
     return jsonResponse({ success: false, error: "Invalid action" }, 400);
   } catch (error) {
     console.error("Geo verify error:", error);
-    return jsonResponse({ success: false, error: error.message }, 500);
+    return jsonResponse({ success: false, error: "Could not verify your location. Please try again." }, 500);
   }
 });

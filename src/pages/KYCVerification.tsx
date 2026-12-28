@@ -116,9 +116,9 @@ export default function KYCVerification() {
       <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }}>
         <div className="flex items-center gap-3 mb-1">
           <Shield className="w-6 h-6 text-success" />
-          <h1 className="text-title">Verify Your Identity</h1>
+          <h1 className="text-title">Identity Verification Demo</h1>
         </div>
-        <p className="text-muted-foreground text-sm">Required by federal law to access financial services</p>
+        <p className="text-muted-foreground text-sm">Beta walkthrough only — this does not verify your identity or unlock real financial services.</p>
       </motion.div>
 
       {/* Progress Steps */}
@@ -152,7 +152,7 @@ export default function KYCVerification() {
       <Card className="p-3 bg-warning/5 border-warning/10 flex items-start gap-2">
         <AlertTriangle className="w-4 h-4 text-warning shrink-0 mt-1" />
         <p className="text-xs text-warning">
-          Required under the USA PATRIOT Act and Bank Secrecy Act. Your information is encrypted and stored securely.
+          Demo only: do not enter a real Social Security number, government ID, or other sensitive personal data. This walkthrough is simulated and nothing is submitted for verification.
         </p>
       </Card>
 
@@ -172,7 +172,7 @@ export default function KYCVerification() {
                   <Input type="date" value={dob} onChange={(e) => setDob(e.target.value)} className="mt-1 bg-secondary border-border" />
                 </div>
                 <div>
-                  <label className="text-xs text-muted-foreground">Social Security Number</label>
+                  <label className="text-xs text-muted-foreground">Demo SSN (use made-up digits)</label>
                   <Input
                     value={ssn}
                     onChange={(e) => setSSN(formatSSN(e.target.value))}
