@@ -1,14 +1,14 @@
+import { lazy, Suspense, useState } from "react";
 import { InfoBannerHost, routeErrorToastsToBanner } from "@/components/ds/InfoBanner";
 import { MotionConfig } from "framer-motion";
+import { Loader2 } from "lucide-react";
 import { T, applyPlatformClass } from "@/lib/motion";
-applyPlatformClass();
-routeErrorToastsToBanner();
+import { PageSkeleton } from "@/components/ui/skeleton";
 import { Toaster } from "@/components/ui/toaster";
 import { Toaster as Sonner } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
-const LandingPage = lazy(() => import("./pages/LandingPage"));
 import { AuthProvider, useAuth } from "@/hooks/useAuth";
 import { PrivyWalletRoot } from "@/wallet/mpc/PrivyWalletRoot";
 import { mpcConfig } from "@/wallet/mpc/config";
@@ -17,6 +17,8 @@ import { ThemeProvider } from "@/components/ThemeProvider";
 import { useGeoVerification } from "@/hooks/useGeoVerification";
 import { AppLayout } from "@/components/layout/AppLayout";
 import { CountryOnboarding } from "@/components/CountryOnboarding";
+
+const LandingPage = lazy(() => import("./pages/LandingPage"));
 const Auth = lazy(() => import("./pages/Auth"));
 const Dashboard = lazy(() => import("./pages/Dashboard"));
 const WalletPage = lazy(() => import("./pages/WalletPage"));
@@ -47,9 +49,9 @@ const Admin = lazy(() => import("./pages/Admin"));
 const OAuthConsent = lazy(() => import("./pages/OAuthConsent"));
 const Notifications = lazy(() => import("./pages/Notifications"));
 const NotFound = lazy(() => import("./pages/NotFound"));
-import { Loader2 } from "lucide-react";
-import { PageSkeleton } from "@/components/ui/skeleton";
-import { lazy, Suspense, useState } from "react";
+
+applyPlatformClass();
+routeErrorToastsToBanner();
 
 const queryClient = new QueryClient();
 
