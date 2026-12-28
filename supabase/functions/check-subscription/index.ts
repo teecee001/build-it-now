@@ -72,20 +72,37 @@ serve(async (req) => {
     const customerId = customers.data[0].id;
     logStep("Found Stripe customer", { customerId });
 
+    const allowedProductIds = new Set(
+      [Deno.env.get("STRIPE_PRO_PRODUCT_ID") ?? "prod_U6tUwJbpoVFlFP"].filter(Boolean),
+    );
     const subscriptions = await stripe.subscriptions.list({
       customer: customerId,
-      status: "active",
-      limit: 1,
+      status: "all",
+      limit: 10,
     });
 
-    const hasActiveSub = subscriptions.data.length > 0;
+    const activeSubscription = subscriptions.data.find((subscription) => (
+      (subscription.status === "active" || subscription.status === "trialing")
+      && subscription.items.data.some((item) => {
+        const product = item.price?.product;
+        const id = typeof product === "string" ? product : product?.id;
+        return !!id && allowedProductIds.has(id);
+      })
+    ));
+
+    const hasActiveSub = !!activeSubscription;
     let productId = null;
     let subscriptionEnd = null;
 
-    if (hasActiveSub) {
-      const subscription = subscriptions.data[0];
-      subscriptionEnd = new Date(subscription.current_period_end * 1000).toISOString();
-      productId = subscription.items.data[0].price.product;
+    if (activeSubscription) {
+      subscriptionEnd = new Date(activeSubscription.current_period_end * 1000).toISOString();
+      const matchingItem = activeSubscription.items.data.find((item) => {
+        const product = item.price?.product;
+        const id = typeof product === "string" ? product : product?.id;
+        return !!id && allowedProductIds.has(id);
+      });
+      const product = matchingItem?.price?.product;
+      productId = typeof product === "string" ? product : product?.id ?? null;
       logStep("Active subscription found", { productId, subscriptionEnd });
     }
 

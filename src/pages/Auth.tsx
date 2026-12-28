@@ -11,7 +11,7 @@ import { ExoLogo } from "@/components/ExoLogo";
 import { supabase } from "@/integrations/supabase/client";
 
 export default function Auth() {
-  const { user, isLoading: authLoading, signIn, signUp, signInWithGoogle } = useAuth();
+  const { user, isLoading: authLoading, isPasswordRecovery, clearPasswordRecovery, signIn, signUp, signInWithGoogle } = useAuth();
   const [searchParams] = useSearchParams();
   const rawNext = searchParams.get("next");
   const nextPath =
@@ -25,6 +25,8 @@ export default function Auth() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [pendingConfirm, setPendingConfirm] = useState(false);
   const [isResetting, setIsResetting] = useState(false);
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
 
   if (authLoading) {
     return (
@@ -34,7 +36,30 @@ export default function Auth() {
     );
   }
 
-  if (user) return <Navigate to={postAuthTarget} replace />;
+  if (user && !isPasswordRecovery) return <Navigate to={postAuthTarget} replace />;
+
+  const handleUpdatePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (newPassword.length < 8) {
+      toast.error("Password must be at least 8 characters");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      toast.error("Passwords do not match");
+      return;
+    }
+    setIsSubmitting(true);
+    const { error } = await supabase.auth.updateUser({ password: newPassword });
+    setIsSubmitting(false);
+    if (error) {
+      toast.error(error.message);
+      return;
+    }
+    setNewPassword("");
+    setConfirmPassword("");
+    clearPasswordRecovery();
+    toast.success("Password updated. You are signed in.");
+  };
 
   const handleForgotPassword = async () => {
     const normalizedEmail = email.trim().toLowerCase();
@@ -63,8 +88,8 @@ export default function Auth() {
         setIsSubmitting(false);
         return;
       }
-      if (password.length < 6) {
-        toast.error("Password must be at least 6 characters");
+      if (password.length < 8) {
+        toast.error("Password must be at least 8 characters");
         setIsSubmitting(false);
         return;
       }
@@ -120,6 +145,57 @@ export default function Auth() {
     else toast.success("Confirmation email sent. Check inbox and spam.");
     setIsSubmitting(false);
   };
+
+  if (isPasswordRecovery) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-background px-4">
+        <motion.div
+          initial={{ opacity: 0, y: 20 }}
+          animate={{ opacity: 1, y: 0 }}
+          className="w-full max-w-md"
+        >
+          <div className="text-center mb-6">
+            <ExoLogo size="lg" variant="mark" />
+            <h1 className="text-2xl font-bold mt-3">Set a new password</h1>
+            <p className="text-muted-foreground mt-2 text-sm">
+              Choose a new password for {user?.email ?? "your account"}.
+            </p>
+          </div>
+          <Card className="p-6 bg-card border-border shadow-card">
+            <form onSubmit={handleUpdatePassword} className="space-y-3">
+              <Input
+                type="password"
+                placeholder="New password (min 8 characters)"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                required
+                minLength={8}
+                autoComplete="new-password"
+                className="h-11 bg-secondary border-border"
+              />
+              <Input
+                type="password"
+                placeholder="Confirm new password"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                required
+                minLength={8}
+                autoComplete="new-password"
+                className="h-11 bg-secondary border-border"
+              />
+              <Button
+                type="submit"
+                className="w-full h-11 bg-foreground text-background hover:bg-foreground/90 font-semibold"
+                disabled={isSubmitting}
+              >
+                {isSubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : "Update password"}
+              </Button>
+            </form>
+          </Card>
+        </motion.div>
+      </div>
+    );
+  }
 
   if (pendingConfirm) {
     return (
@@ -262,11 +338,11 @@ export default function Auth() {
             />
             <Input
               type="password"
-              placeholder={isSignUp ? "Password (min 6 characters)" : "Password"}
+              placeholder={isSignUp ? "Password (min 8 characters)" : "Password"}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               required
-              minLength={6}
+              minLength={8}
               autoComplete={isSignUp ? "new-password" : "current-password"}
               className="h-11 bg-secondary border-border"
             />

@@ -50,160 +50,204 @@ serve(async (req) => {
       }
 
       case "savings_transfer": {
-        const { direction, amount } = body;
-        if (!amount || amount <= 0) throw new Error("Invalid amount");
+        const direction = body.direction === "to_wallet" || body.direction === "to_savings" ? body.direction : null;
+        if (!direction) throw new Error("Invalid direction");
+        const amount = roundAmount(finitePositive(body.amount, "amount"));
 
-        const { data: wallet, error: wErr } = await supabase
-          .from("wallets").select("*").eq("user_id", userId).eq("currency", "USD").maybeSingle();
-        if (wErr || !wallet) throw new Error("USD wallet not found");
+        const wallet = await getUsdWallet(supabase, userId);
+        if (direction === "to_savings" && Number(wallet.balance) + EPSILON < amount) {
+          throw new Error("Insufficient wallet balance");
+        }
+        if (direction === "to_wallet" && Number(wallet.savings_balance ?? 0) + EPSILON < amount) {
+          throw new Error("Insufficient savings balance");
+        }
 
-        if (direction === "to_savings") {
-          if (wallet.balance < amount) throw new Error("Insufficient wallet balance");
-          await supabase.from("wallets").update({
-            balance: wallet.balance - amount,
-            savings_balance: (wallet.savings_balance ?? 0) + amount,
-          }).eq("id", wallet.id);
-          await supabase.from("transactions").insert({
-            user_id: userId, type: "deposit", amount: -amount,
-            description: `Transfer to Savings — 6.0% APY`, status: "completed",
-            metadata: { savings_transfer: true, direction: "to_savings" },
-          });
-        } else if (direction === "to_wallet") {
-          if ((wallet.savings_balance ?? 0) < amount) throw new Error("Insufficient savings balance");
-          await supabase.from("wallets").update({
-            balance: wallet.balance + amount,
-            savings_balance: (wallet.savings_balance ?? 0) - amount,
-          }).eq("id", wallet.id);
-          await supabase.from("transactions").insert({
-            user_id: userId, type: "deposit", amount,
-            description: "Withdrawal from Savings", status: "completed",
-            metadata: { savings_transfer: true, direction: "to_wallet" },
-          });
-        } else {
-          throw new Error("Invalid direction");
+        const delta = direction === "to_savings"
+          ? { balance: -amount, savings_balance: amount }
+          : { balance: amount, savings_balance: -amount };
+        await adjustWallet(supabase, wallet.id, delta);
+
+        const { error: txError } = await supabase.from("transactions").insert({
+          user_id: userId, type: "deposit", amount: direction === "to_savings" ? -amount : amount,
+          description: direction === "to_savings" ? "Transfer to Savings — 6.0% APY" : "Withdrawal from Savings",
+          status: "completed",
+          metadata: { savings_transfer: true, direction },
+        });
+        if (txError) {
+          await rollback(() => adjustWallet(supabase, wallet.id, direction === "to_savings"
+            ? { balance: amount, savings_balance: -amount }
+            : { balance: -amount, savings_balance: amount }), "savings_transfer");
+          throw new Error("Could not record the transfer. No money was moved. Please try again.");
         }
         return ok({ success: true });
       }
 
       case "crypto_trade": {
-        const code = String(body.code || "");
-        const action = String(body.action || "");
+        const code = String(body.code || "").trim().toUpperCase();
+        const action = String(body.action || "").trim().toLowerCase();
         const quoted = finitePositive(body.price, "price");
-        if (!code) throw new Error("Invalid parameters");
+        if (!code || (action !== "buy" && action !== "sell")) throw new Error("Invalid parameters");
         const price = await liveUsdPrice(code, quoted);
-
-        const { data: usdWallet, error: wErr } = await supabase
-          .from("wallets").select("*").eq("user_id", userId).eq("currency", "USD").maybeSingle();
-        if (wErr || !usdWallet) throw new Error("No USD wallet");
+        const usdWallet = await getUsdWallet(supabase, userId);
 
         if (action === "buy") {
-          const usd = finitePositive(body.amount, "amount");
-          if (Number(usdWallet.balance) + 1e-8 < usd) throw new Error("Insufficient USD balance");
+          const usd = roundAmount(finitePositive(body.amount, "amount"));
+          if (Number(usdWallet.balance) + EPSILON < usd) throw new Error("Insufficient USD balance");
           const units = usd / price;
-          const { error: uErr } = await supabase.from("wallets")
-            .update({ balance: Number(usdWallet.balance) - usd }).eq("id", usdWallet.id);
-          if (uErr) throw new Error(uErr.message);
-          await upsertCryptoHolding(supabase, userId, code, units, price);
-          await supabase.from("transactions").insert({
+          await adjustWallet(supabase, usdWallet.id, { balance: -usd });
+          try {
+            await upsertCryptoHolding(supabase, userId, code, units, price);
+          } catch (error) {
+            await rollback(() => adjustWallet(supabase, usdWallet.id, { balance: usd }), "crypto buy holding");
+            throw error;
+          }
+          const { error: txError } = await supabase.from("transactions").insert({
             user_id: userId, type: "purchase", amount: -usd, status: "completed",
             description: `Bought ${units.toFixed(6)} ${code} at $${price.toLocaleString()}`,
             metadata: { crypto: code, crypto_amount: units, price_per_unit: price, action: "buy" },
           });
+          if (txError) {
+            await rollback(async () => {
+              await upsertCryptoHolding(supabase, userId, code, -units, price);
+              await adjustWallet(supabase, usdWallet.id, { balance: usd });
+            }, "crypto buy ledger");
+            throw new Error("Could not record the purchase. No money was moved. Please try again.");
+          }
         } else if (action === "sell") {
-          const units = finitePositive(body.amount, "amount");
-          const holding = await getCryptoHolding(supabase, userId, code);
-          if (holding + 1e-12 < units) throw new Error(`Insufficient ${code} balance`);
-          const credit = units * price;
-          const { error: uErr } = await supabase.from("wallets")
-            .update({ balance: Number(usdWallet.balance) + credit }).eq("id", usdWallet.id);
-          if (uErr) throw new Error(uErr.message);
+          const units = roundAmount(finitePositive(body.amount, "amount"));
+          const holding = Number(await getCryptoHolding(supabase, userId, code));
+          if (holding + EPSILON < units) throw new Error(`Insufficient ${code} balance`);
+          const credit = roundAmount(units * price);
           await upsertCryptoHolding(supabase, userId, code, -units, price);
-          await supabase.from("transactions").insert({
+          try {
+            await adjustWallet(supabase, usdWallet.id, { balance: credit });
+          } catch (error) {
+            await rollback(() => upsertCryptoHolding(supabase, userId, code, units, price), "crypto sell wallet");
+            throw error;
+          }
+          const { error: txError } = await supabase.from("transactions").insert({
             user_id: userId, type: "purchase", amount: credit, status: "completed",
             description: `Sold ${units.toFixed(6)} ${code} at $${price.toLocaleString()}`,
             metadata: { crypto: code, crypto_amount: units, price_per_unit: price, action: "sell" },
           });
-        } else {
-          throw new Error("Invalid action");
+          if (txError) {
+            await rollback(async () => {
+              await adjustWallet(supabase, usdWallet.id, { balance: -credit });
+              await upsertCryptoHolding(supabase, userId, code, units, price);
+            }, "crypto sell ledger");
+            throw new Error("Could not record the sale. No money was moved. Please try again.");
+          }
         }
         return ok({ success: true });
       }
 
       case "crypto_send": {
-        const code = String(body.code || "");
-        const units = finitePositive(body.amount, "amount");
-        const address = String(body.address || body.recipient || "").slice(0, 200);
+        const code = String(body.code || "").trim().toUpperCase();
+        const units = roundAmount(finitePositive(body.amount, "amount"));
+        const address = String(body.address || body.recipient || "").trim().slice(0, 200);
         if (!code || !address) throw new Error("Invalid parameters");
-        const holding = await getCryptoHolding(supabase, userId, code);
-        if (holding + 1e-12 < units) throw new Error(`Insufficient ${code} balance`);
-        await upsertCryptoHolding(supabase, userId, code, -units, Number(body.price) || 0);
-        await supabase.from("transactions").insert({
-          user_id: userId, type: "send", amount: -(units * (Number(body.price) || 0)), status: "completed",
+        const price = await liveUsdPrice(code, finitePositive(body.price, "price"));
+        const holding = Number(await getCryptoHolding(supabase, userId, code));
+        if (holding + EPSILON < units) throw new Error(`Insufficient ${code} balance`);
+        await upsertCryptoHolding(supabase, userId, code, -units, price);
+        const { error: txError } = await supabase.from("transactions").insert({
+          user_id: userId, type: "send", amount: -(units * price), status: "completed",
           description: `Sent ${units.toFixed(6)} ${code}`,
           recipient: address,
           metadata: { crypto: code, crypto_amount: units, action: "crypto_send", wallet_address: address },
         });
+        if (txError) {
+          await rollback(() => upsertCryptoHolding(supabase, userId, code, units, price), "crypto_send ledger");
+          throw new Error("Could not record the crypto send. No money was moved. Please try again.");
+        }
         return ok({ success: true });
       }
 
       case "crypto_swap": {
-        const from = String(body.code || body.from || "");
-        const to = String(body.swap_to || body.to || "");
-        const units = finitePositive(body.amount, "amount");
+        const from = String(body.code || body.from || "").trim().toUpperCase();
+        const to = String(body.swap_to || body.to || "").trim().toUpperCase();
+        const units = roundAmount(finitePositive(body.amount, "amount"));
+        if (!from || !to || from === to) throw new Error("Invalid swap pair");
         const fromPrice = await liveUsdPrice(from, finitePositive(body.price, "price"));
         const toPrice = await liveUsdPrice(to, finitePositive(body.swap_to_price, "swap price"));
-        if (!from || !to || from === to) throw new Error("Invalid swap pair");
-        const holding = await getCryptoHolding(supabase, userId, from);
-        if (holding + 1e-12 < units) throw new Error(`Insufficient ${from} balance`);
-        const received = (units * fromPrice) / toPrice;
+        const holding = Number(await getCryptoHolding(supabase, userId, from));
+        if (holding + EPSILON < units) throw new Error(`Insufficient ${from} balance`);
+        const received = roundAmount((units * fromPrice) / toPrice);
         await upsertCryptoHolding(supabase, userId, from, -units, fromPrice);
-        await upsertCryptoHolding(supabase, userId, to, received, toPrice);
-        await supabase.from("transactions").insert({
+        try {
+          await upsertCryptoHolding(supabase, userId, to, received, toPrice);
+        } catch (error) {
+          await rollback(() => upsertCryptoHolding(supabase, userId, from, units, fromPrice), "crypto swap credit");
+          throw error;
+        }
+        const { error: txError } = await supabase.from("transactions").insert({
           user_id: userId, type: "conversion", amount: -units, status: "completed",
           description: `Swapped ${units.toFixed(6)} ${from} → ${received.toFixed(6)} ${to}`,
           metadata: { from, to, amount: units, received, action: "swap" },
         });
+        if (txError) {
+          await rollback(async () => {
+            await upsertCryptoHolding(supabase, userId, to, -received, toPrice);
+            await upsertCryptoHolding(supabase, userId, from, units, fromPrice);
+          }, "crypto swap ledger");
+          throw new Error("Could not record the swap. No money was moved. Please try again.");
+        }
         return ok({ success: true, received });
       }
 
       case "stock_trade": {
-        const ticker = String(body.ticker || "");
-        const action = String(body.action || "");
-        const shares = finitePositive(body.shares, "shares");
+        const ticker = String(body.ticker || "").trim().toUpperCase();
+        const action = String(body.action || "").trim().toLowerCase();
+        const shares = roundAmount(finitePositive(body.shares, "shares"));
         const quoted = finitePositive(body.price, "price");
-        if (!ticker) throw new Error("Invalid parameters");
+        if (!ticker || (action !== "buy" && action !== "sell")) throw new Error("Invalid parameters");
         const price = await liveStockPrice(ticker, quoted);
-        const dollars = shares * price;
-
-        const { data: usdWallet, error: wErr } = await supabase
-          .from("wallets").select("*").eq("user_id", userId).eq("currency", "USD").maybeSingle();
-        if (wErr || !usdWallet) throw new Error("No USD wallet");
+        const dollars = roundAmount(shares * price);
+        const usdWallet = await getUsdWallet(supabase, userId);
 
         if (action === "buy") {
-          if (Number(usdWallet.balance) + 1e-8 < dollars) throw new Error("Insufficient USD balance");
-          const { error: uErr } = await supabase.from("wallets")
-            .update({ balance: Number(usdWallet.balance) - dollars }).eq("id", usdWallet.id);
-          if (uErr) throw new Error(uErr.message);
-          await upsertStockHolding(supabase, userId, ticker, shares, price);
-          await supabase.from("transactions").insert({
+          if (Number(usdWallet.balance) + EPSILON < dollars) throw new Error("Insufficient USD balance");
+          await adjustWallet(supabase, usdWallet.id, { balance: -dollars });
+          try {
+            await upsertStockHolding(supabase, userId, ticker, shares, price);
+          } catch (error) {
+            await rollback(() => adjustWallet(supabase, usdWallet.id, { balance: dollars }), "stock buy holding");
+            throw error;
+          }
+          const { error: txError } = await supabase.from("transactions").insert({
             user_id: userId, type: "purchase", amount: -dollars, status: "completed",
             description: `Bought ${shares.toFixed(4)} shares of ${ticker} at $${price.toFixed(2)}`,
             metadata: { stock: ticker, shares, price_per_share: price, action: "stock_buy" },
           });
+          if (txError) {
+            await rollback(async () => {
+              await upsertStockHolding(supabase, userId, ticker, -shares, price);
+              await adjustWallet(supabase, usdWallet.id, { balance: dollars });
+            }, "stock buy ledger");
+            throw new Error("Could not record the purchase. No money was moved. Please try again.");
+          }
         } else if (action === "sell") {
-          const currentShares = await getStockShares(supabase, userId, ticker);
-          if (currentShares + 1e-8 < shares) throw new Error(`Insufficient ${ticker} shares`);
-          const { error: uErr } = await supabase.from("wallets")
-            .update({ balance: Number(usdWallet.balance) + dollars }).eq("id", usdWallet.id);
-          if (uErr) throw new Error(uErr.message);
+          const currentShares = Number(await getStockShares(supabase, userId, ticker));
+          if (currentShares + EPSILON < shares) throw new Error(`Insufficient ${ticker} shares`);
           await upsertStockHolding(supabase, userId, ticker, -shares, price);
-          await supabase.from("transactions").insert({
+          try {
+            await adjustWallet(supabase, usdWallet.id, { balance: dollars });
+          } catch (error) {
+            await rollback(() => upsertStockHolding(supabase, userId, ticker, shares, price), "stock sell wallet");
+            throw error;
+          }
+          const { error: txError } = await supabase.from("transactions").insert({
             user_id: userId, type: "purchase", amount: dollars, status: "completed",
             description: `Sold ${shares.toFixed(4)} shares of ${ticker} at $${price.toFixed(2)}`,
             metadata: { stock: ticker, shares, price_per_share: price, action: "stock_sell" },
           });
-        } else {
-          throw new Error("Invalid action");
+          if (txError) {
+            await rollback(async () => {
+              await adjustWallet(supabase, usdWallet.id, { balance: -dollars });
+              await upsertStockHolding(supabase, userId, ticker, shares, price);
+            }, "stock sell ledger");
+            throw new Error("Could not record the sale. No money was moved. Please try again.");
+          }
         }
         return ok({ success: true });
       }
@@ -216,36 +260,36 @@ serve(async (req) => {
           .eq("role", "admin")
           .maybeSingle();
         if (roleErr || !roleRow) throw new Error("Only an admin can add money to a wallet.");
-        const amount = finitePositive(body.amount, "amount");
+        const amount = roundAmount(finitePositive(body.amount, "amount"));
         if (amount > 100000) throw new Error("Demo deposits are capped at $100,000");
-        const { data: wallet, error: wErr } = await supabase
-          .from("wallets").select("*").eq("user_id", userId).eq("currency", "USD").maybeSingle();
-        if (wErr || !wallet) throw new Error("USD wallet not found");
-        const { error: uErr } = await supabase.from("wallets")
-          .update({ balance: Number(wallet.balance) + amount }).eq("id", wallet.id);
-        if (uErr) throw new Error(uErr.message);
+        const wallet = await getUsdWallet(supabase, userId);
+        await adjustWallet(supabase, wallet.id, { balance: amount });
         const method = body.method === "bank" ? "Bank transfer deposit (demo)" : "Card deposit (demo)";
-        await supabase.from("transactions").insert({
+        const { error: txError } = await supabase.from("transactions").insert({
           user_id: userId, type: "deposit", amount, status: "completed", description: method,
         });
+        if (txError) {
+          await rollback(() => adjustWallet(supabase, wallet.id, { balance: -amount }), "demo_deposit ledger");
+          throw new Error("Could not record the deposit. Please try again.");
+        }
         return ok({ success: true });
       }
 
       case "bill_pay": {
-        const amount = finitePositive(body.amount, "amount");
+        const amount = roundAmount(finitePositive(body.amount, "amount"));
         const name = String(body.biller_name || "bill").slice(0, 80);
-        const { data: wallet, error: wErr } = await supabase
-          .from("wallets").select("*").eq("user_id", userId).eq("currency", "USD").maybeSingle();
-        if (wErr || !wallet) throw new Error("USD wallet not found");
-        if (Number(wallet.balance) + 1e-8 < amount) throw new Error("Insufficient balance");
+        const wallet = await getUsdWallet(supabase, userId);
+        if (Number(wallet.balance) + EPSILON < amount) throw new Error("Insufficient balance");
         const cashback = Math.round(amount * 0.01 * 100) / 100;
-        const { error: uErr } = await supabase.from("wallets")
-          .update({ balance: Number(wallet.balance) - amount + cashback }).eq("id", wallet.id);
-        if (uErr) throw new Error(uErr.message);
-        await supabase.from("transactions").insert([
+        await adjustWallet(supabase, wallet.id, { balance: -amount + cashback });
+        const { error: txError } = await supabase.from("transactions").insert([
           { user_id: userId, type: "bill_payment", amount: -amount, status: "completed", description: `Bill payment — ${name}` },
           { user_id: userId, type: "cashback", amount: cashback, status: "completed", description: `1% cashback — ${name}` },
         ]);
+        if (txError) {
+          await rollback(() => adjustWallet(supabase, wallet.id, { balance: amount - cashback }), "bill_pay ledger");
+          throw new Error("Could not record the bill payment. No money was moved. Please try again.");
+        }
         return ok({ success: true, cashback });
       }
 
@@ -266,93 +310,84 @@ serve(async (req) => {
       }
 
       case "convert": {
-        const { from_currency, to_currency } = body;
-        const amount = Number(body.amount);
-        const rate = await checkedRate(String(from_currency), String(to_currency), Number(body.rate));
-
-        if (!from_currency || !to_currency) {
-          throw new Error("Missing from/to currency");
-        }
-        if (!Number.isFinite(amount) || amount <= 0) {
-          throw new Error("Invalid amount");
-        }
-        if (!Number.isFinite(rate) || rate <= 0) {
-          throw new Error("Invalid or missing exchange rate — wait for live rates and try again");
-        }
-        if (from_currency === to_currency) {
-          throw new Error("Currencies must be different");
-        }
+        const fromCurrency = String(body.from_currency ?? "").trim().toUpperCase();
+        const toCurrency = String(body.to_currency ?? "").trim().toUpperCase();
+        const amount = roundAmount(finitePositive(body.amount, "amount"));
+        if (!fromCurrency || !toCurrency) throw new Error("Missing from/to currency");
+        if (fromCurrency === toCurrency) throw new Error("Currencies must be different");
+        const rate = await checkedRate(fromCurrency, toCurrency, Number(body.rate));
 
         const { data: fromWallet, error: fErr } = await supabase
           .from("wallets")
           .select("*")
           .eq("user_id", userId)
-          .eq("currency", from_currency)
+          .eq("currency", fromCurrency)
           .maybeSingle();
 
         if (fErr) throw new Error(`Wallet lookup failed: ${fErr.message}`);
-        if (!fromWallet) throw new Error(`No ${from_currency} wallet`);
+        if (!fromWallet) throw new Error(`No ${fromCurrency} wallet`);
 
         // Float-safe: allow tiny rounding drift
-        if (fromWallet.balance + 1e-8 < amount) {
+        if (Number(fromWallet.balance) + EPSILON < amount) {
           throw new Error(
-            `Insufficient ${from_currency} balance (have ${Number(fromWallet.balance).toFixed(2)}, need ${amount.toFixed(2)})`,
+            `Insufficient ${fromCurrency} balance (have ${Number(fromWallet.balance).toFixed(2)}, need ${amount.toFixed(2)})`,
           );
         }
 
-        const debit = Math.min(amount, fromWallet.balance);
+        const debit = roundAmount(Math.min(amount, Number(fromWallet.balance)));
 
-        let { data: toWallet } = await supabase
-          .from("wallets")
-          .select("*")
-          .eq("user_id", userId)
-          .eq("currency", to_currency)
-          .maybeSingle();
-
+        let toWallet: { id: string } | null = null;
+        {
+          const { data } = await supabase
+            .from("wallets")
+            .select("id")
+            .eq("user_id", userId)
+            .eq("currency", toCurrency)
+            .maybeSingle();
+          toWallet = data;
+        }
         if (!toWallet) {
           const { data: newWallet, error: cErr } = await supabase
             .from("wallets")
-            .insert({
-              user_id: userId,
-              balance: 0,
-              savings_balance: 0,
-              currency: to_currency,
-            })
-            .select()
+            .insert({ user_id: userId, balance: 0, savings_balance: 0, currency: toCurrency })
+            .select("id")
             .maybeSingle();
-          if (cErr) throw new Error(`Could not create ${to_currency} wallet: ${cErr.message}`);
+          if (cErr) throw new Error(`Could not create ${toCurrency} wallet: ${cErr.message}`);
           toWallet = newWallet;
         }
-        if (!toWallet) throw new Error(`Could not open ${to_currency} wallet`);
+        if (!toWallet) throw new Error(`Could not open ${toCurrency} wallet`);
 
-        const convertedAmount = debit * rate;
+        const convertedAmount = roundAmount(debit * rate);
 
-        const { error: u1 } = await supabase
-          .from("wallets")
-          .update({ balance: fromWallet.balance - debit })
-          .eq("id", fromWallet.id);
-        if (u1) throw new Error(`Debit failed: ${u1.message}`);
+        await adjustWallet(supabase, fromWallet.id, { balance: -debit });
+        try {
+          await adjustWallet(supabase, toWallet.id, { balance: convertedAmount });
+        } catch (error) {
+          await rollback(() => adjustWallet(supabase, fromWallet.id, { balance: debit }), "convert credit");
+          throw error;
+        }
 
-        const { error: u2 } = await supabase
-          .from("wallets")
-          .update({ balance: (toWallet.balance ?? 0) + convertedAmount })
-          .eq("id", toWallet.id);
-        if (u2) throw new Error(`Credit failed: ${u2.message}`);
-
-        await supabase.from("transactions").insert({
+        const { error: txError } = await supabase.from("transactions").insert({
           user_id: userId,
           type: "conversion",
           amount: -Math.abs(debit),
           status: "completed",
-          description: `Converted ${debit.toFixed(2)} ${from_currency} → ${convertedAmount.toFixed(4)} ${to_currency}`,
+          description: `Converted ${debit.toFixed(2)} ${fromCurrency} → ${convertedAmount.toFixed(4)} ${toCurrency}`,
           metadata: {
-            from: from_currency,
-            to: to_currency,
+            from: fromCurrency,
+            to: toCurrency,
             from_amount: debit,
             to_amount: convertedAmount,
             rate,
           },
         });
+        if (txError) {
+          await rollback(async () => {
+            await adjustWallet(supabase, toWallet.id, { balance: -convertedAmount });
+            await adjustWallet(supabase, fromWallet.id, { balance: debit });
+          }, "convert ledger");
+          throw new Error("Could not record the conversion. No money was moved. Please try again.");
+        }
 
         return ok({ success: true, convertedAmount });
       }
@@ -558,6 +593,159 @@ async function liveStockPrice(ticker: string, clientPrice: number): Promise<numb
   return live;
 }
 
+// Balances and holdings are read-modify-write in PostgREST, so every mutation
+// below uses compare-and-swap on the previous value and retries on conflict.
+// That stops two concurrent requests from spending the same balance twice.
+const MAX_CAS_ATTEMPTS = 6;
+const EPSILON = 1e-8;
+
+function roundAmount(n: number): number {
+  const r = Math.round(n * 1e8) / 1e8;
+  if (!Number.isFinite(r)) throw new Error("Invalid amount");
+  return r;
+}
+
+async function rollback(step: () => Promise<unknown>, label: string): Promise<void> {
+  try {
+    await step();
+  } catch (error) {
+    console.error(`[wallet-operation] rollback failed (${label}):`, error instanceof Error ? error.message : error);
+  }
+}
+
+async function getUsdWallet(supabase: SupabaseClient, userId: string) {
+  const { data, error } = await supabase
+    .from("wallets").select("*").eq("user_id", userId).eq("currency", "USD").maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data) throw new Error("USD wallet not found");
+  return data;
+}
+
+async function adjustWallet(
+  supabase: SupabaseClient,
+  walletId: string,
+  delta: { balance?: number; savings_balance?: number },
+): Promise<void> {
+  for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+    const { data: wallet, error } = await supabase
+      .from("wallets")
+      .select("id, balance, savings_balance")
+      .eq("id", walletId)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!wallet) throw new Error("Wallet not found");
+
+    const oldBalance = Number(wallet.balance);
+    const oldSavings = Number(wallet.savings_balance ?? 0);
+    const newBalance = roundAmount(oldBalance + (delta.balance ?? 0));
+    const newSavings = roundAmount(oldSavings + (delta.savings_balance ?? 0));
+    if (newBalance < -EPSILON || newSavings < -EPSILON) throw new Error("Insufficient balance");
+
+    const { data: updated, error: updateError } = await supabase
+      .from("wallets")
+      .update({
+        balance: Math.max(0, newBalance),
+        savings_balance: Math.max(0, newSavings),
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", walletId)
+      .eq("balance", oldBalance)
+      .eq("savings_balance", oldSavings)
+      .select("id");
+
+    if (updateError) {
+      if (/check constraint|balance >= 0|savings_balance >= 0/i.test(updateError.message ?? "")) {
+        throw new Error("Insufficient balance");
+      }
+      throw new Error(updateError.message);
+    }
+    if (Array.isArray(updated) && updated.length === 1) return;
+  }
+  throw new Error("Your wallet changed while processing. Please try again.");
+}
+
+type HoldingSpec = {
+  table: "crypto_holdings" | "stock_holdings";
+  codeColumn: "crypto_code" | "ticker";
+  amountColumn: "amount" | "shares";
+  zeroThreshold: number;
+};
+
+const CRYPTO_HOLDING: HoldingSpec = {
+  table: "crypto_holdings",
+  codeColumn: "crypto_code",
+  amountColumn: "amount",
+  zeroThreshold: 0.000001,
+};
+
+const STOCK_HOLDING: HoldingSpec = {
+  table: "stock_holdings",
+  codeColumn: "ticker",
+  amountColumn: "shares",
+  zeroThreshold: 0.0001,
+};
+
+async function adjustHolding(
+  supabase: SupabaseClient,
+  userId: string,
+  spec: HoldingSpec,
+  code: string,
+  delta: number,
+  price: number,
+): Promise<void> {
+  for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+    const { data: existing, error } = await supabase
+      .from(spec.table)
+      .select("*")
+      .eq("user_id", userId)
+      .eq(spec.codeColumn, code)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+
+    if (!existing) {
+      if (delta < 0) throw new Error(`Insufficient ${code} balance`);
+      const { error: insertError } = await supabase.from(spec.table).insert({
+        user_id: userId,
+        [spec.codeColumn]: code,
+        [spec.amountColumn]: roundAmount(delta),
+        avg_buy_price: price,
+      });
+      if (!insertError) return;
+      if (insertError.code === "23505") continue;
+      throw new Error(insertError.message);
+    }
+
+    const current = Number(existing[spec.amountColumn]);
+    const next = roundAmount(current + delta);
+    if (next < -EPSILON) throw new Error(`Insufficient ${code} balance`);
+
+    if (next <= spec.zeroThreshold) {
+      const { data: deleted, error: deleteError } = await supabase
+        .from(spec.table)
+        .delete()
+        .eq("id", existing.id)
+        .eq(spec.amountColumn, current)
+        .select("id");
+      if (deleteError) throw new Error(deleteError.message);
+      if (Array.isArray(deleted) && deleted.length === 1) return;
+      continue;
+    }
+
+    const newAvg = delta > 0
+      ? ((Number(existing.avg_buy_price) * current) + (price * delta)) / next
+      : Number(existing.avg_buy_price);
+    const { data: updated, error: updateError } = await supabase
+      .from(spec.table)
+      .update({ [spec.amountColumn]: next, avg_buy_price: roundAmount(newAvg) })
+      .eq("id", existing.id)
+      .eq(spec.amountColumn, current)
+      .select("id");
+    if (updateError) throw new Error(updateError.message);
+    if (Array.isArray(updated) && updated.length === 1) return;
+  }
+  throw new Error(`Could not update your ${code} holding. Please try again.`);
+}
+
 async function upsertCryptoHolding(
   supabase: SupabaseClient,
   userId: string,
@@ -565,30 +753,14 @@ async function upsertCryptoHolding(
   amountDelta: number,
   price: number,
 ) {
-  const { data: existing } = await supabase
-    .from("crypto_holdings").select("*").eq("user_id", userId).eq("crypto_code", code).maybeSingle();
-
-  if (existing) {
-    const newAmount = existing.amount + amountDelta;
-    if (newAmount <= 0.000001) {
-      await supabase.from("crypto_holdings").delete().eq("id", existing.id);
-    } else {
-      const newAvg = amountDelta > 0
-        ? (existing.avg_buy_price * existing.amount + price * amountDelta) / newAmount
-        : existing.avg_buy_price;
-      await supabase.from("crypto_holdings").update({ amount: newAmount, avg_buy_price: newAvg }).eq("id", existing.id);
-    }
-  } else if (amountDelta > 0) {
-    await supabase.from("crypto_holdings").insert({
-      user_id: userId, crypto_code: code, amount: amountDelta, avg_buy_price: price,
-    });
-  }
+  await adjustHolding(supabase, userId, CRYPTO_HOLDING, code, amountDelta, price);
 }
 
 async function getCryptoHolding(supabase: SupabaseClient, userId: string, code: string): Promise<number> {
-  const { data } = await supabase
+  const { data, error } = await supabase
     .from("crypto_holdings").select("amount").eq("user_id", userId).eq("crypto_code", code).maybeSingle();
-  return data?.amount ?? 0;
+  if (error) throw new Error(error.message);
+  return Number(data?.amount ?? 0);
 }
 
 async function upsertStockHolding(
@@ -598,28 +770,12 @@ async function upsertStockHolding(
   sharesDelta: number,
   price: number,
 ) {
-  const { data: existing } = await supabase
-    .from("stock_holdings").select("*").eq("user_id", userId).eq("ticker", ticker).maybeSingle();
-
-  if (existing) {
-    const newShares = existing.shares + sharesDelta;
-    if (newShares <= 0.0001) {
-      await supabase.from("stock_holdings").delete().eq("id", existing.id);
-    } else {
-      const newAvg = sharesDelta > 0
-        ? (existing.avg_buy_price * existing.shares + price * sharesDelta) / newShares
-        : existing.avg_buy_price;
-      await supabase.from("stock_holdings").update({ shares: newShares, avg_buy_price: newAvg }).eq("id", existing.id);
-    }
-  } else if (sharesDelta > 0) {
-    await supabase.from("stock_holdings").insert({
-      user_id: userId, ticker, shares: sharesDelta, avg_buy_price: price,
-    });
-  }
+  await adjustHolding(supabase, userId, STOCK_HOLDING, ticker, sharesDelta, price);
 }
 
 async function getStockShares(supabase: SupabaseClient, userId: string, ticker: string): Promise<number> {
-  const { data } = await supabase
+  const { data, error } = await supabase
     .from("stock_holdings").select("shares").eq("user_id", userId).eq("ticker", ticker).maybeSingle();
-  return data?.shares ?? 0;
+  if (error) throw new Error(error.message);
+  return Number(data?.shares ?? 0);
 }
